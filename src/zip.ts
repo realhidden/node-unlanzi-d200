@@ -14,6 +14,10 @@ import { dbg, dbgVerbose } from './debug';
 
 const INVALID_BYTES = new Set([0x00, 0x7c]);
 
+// Fixed entry timestamps keep builds byte-identical apart from the pad,
+// which the boundary search below relies on.
+const ENTRY_DATE = new Date(2024, 0, 1);
+
 // Monotonic counter to generate unique icon filenames per ZIP.
 // The device caches images by path — reusing the same name with
 // different content causes the device to show stale images.
@@ -27,6 +31,13 @@ function getBadBoundaries(data: Buffer): number[] {
     }
   }
   return bad;
+}
+
+function isCompressedImage(buf: Buffer): boolean {
+  return (
+    (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) || // PNG
+    (buf[0] === 0xff && buf[1] === 0xd8) // JPEG
+  );
 }
 
 export interface ButtonConfig {
@@ -66,13 +77,16 @@ async function buildRawZip(
   // byte we add shifts the rest of the ZIP by exactly 1 byte. This makes
   // the boundary workaround deterministic regardless of image compression.
   if (padSize > 0) {
-    zip.file('pad.txt', 'A'.repeat(padSize), { compression: 'STORE' });
+    zip.file('pad.txt', 'A'.repeat(padSize), { compression: 'STORE', date: ENTRY_DATE });
   }
 
-  const imageCompression = useStored ? 'STORE' : 'DEFLATE';
   const imageOptions = useStored
-    ? { compression: 'STORE' as const }
-    : { compression: 'DEFLATE' as const, compressionOptions: { level: 1 } };
+    ? { compression: 'STORE' as const, date: ENTRY_DATE }
+    : { compression: 'DEFLATE' as const, compressionOptions: { level: 1 }, date: ENTRY_DATE };
+  // PNG and JPEG data is already compressed: deflating it again saves
+  // next to nothing and was the most expensive step of a ZIP build
+  // (~45ms of ~55ms for a full 13-key update on a Raspberry Pi).
+  const storeOptions = { compression: 'STORE' as const, date: ENTRY_DATE };
 
   for (const [index, config] of buttons) {
     const col = index % buttonCols;
@@ -90,7 +104,7 @@ async function buildRawZip(
 
     if (config.image) {
       const iconName = `btn_${index}_${zipSeq}.png`;
-      zip.file(`icons/${iconName}`, config.image, imageOptions);
+      zip.file(`icons/${iconName}`, config.image, isCompressedImage(config.image) ? storeOptions : imageOptions);
       entry.ViewParam[0].Icon = `icons/${iconName}`;
     }
 
@@ -162,16 +176,39 @@ export async function buildButtonZip(
   // The pad.txt is always STORED (raw bytes), so each byte added shifts
   // ALL subsequent content by exactly 1. Trying 1024 sizes covers every
   // possible alignment against the 1024-byte packet grid. Guaranteed.
+  //
+  // Rebuilding the ZIP for each size took ~10ms a try on a Raspberry Pi
+  // and 20–30 tries were common for a full panel. Instead, build once
+  // with a 1-byte pad and predict every other size by shifting that
+  // buffer; only the central directory's offset fields differ from the
+  // prediction, so the real build confirms the first likely candidate.
+  const base = (await buildRawZip(buttons, buttonCols, 1, useStored, smallWindowMode)).zipBuffer;
+  const padDataStart = 30 + base.readUInt16LE(26) + base.readUInt16LE(28); // after pad's local header
+  let builds = 2;
+
   for (let padSize = 1; padSize <= PACKET_SIZE; padSize++) {
-    ({ zipBuffer } = await buildRawZip(buttons, buttonCols, padSize, useStored, smallWindowMode));
+    const shift = padSize - 1;
+    let predictedOk = true;
+    for (let i = CHUNK_SIZE; i < base.length + shift; i += PACKET_SIZE) {
+      if (i < padDataStart + padSize) continue; // inside the pad: 'A'
+      if (INVALID_BYTES.has(base[i - shift])) {
+        predictedOk = false;
+        break;
+      }
+    }
+    if (!predictedOk) continue;
+
+    if (padSize === 1) {
+      zipBuffer = base;
+    } else {
+      ({ zipBuffer } = await buildRawZip(buttons, buttonCols, padSize, useStored, smallWindowMode));
+      builds++;
+    }
     bad = getBadBoundaries(zipBuffer);
 
     if (bad.length === 0) {
       dbg('zip', `manifest: ${manifestJson}`);
-      dbg('zip', `size=${zipBuffer.length} bytes, pad=${padSize}, ${Math.ceil((zipBuffer.length - CHUNK_SIZE) / PACKET_SIZE) + 1} packets`);
-      if (padSize > 5) {
-        dbg('zip', `boundary workaround: passed on attempt ${padSize}`);
-      }
+      dbg('zip', `size=${zipBuffer.length} bytes, pad=${padSize}, ${builds} builds, ${Math.ceil((zipBuffer.length - CHUNK_SIZE) / PACKET_SIZE) + 1} packets`);
       zipSeq++;
       return zipBuffer;
     }

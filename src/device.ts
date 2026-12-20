@@ -129,6 +129,38 @@ function describeDevice(d: HID.Device): string {
   );
 }
 
+/** Converted images, keyed by the caller's Buffer (callers reuse cached buffers) */
+const preparedPng = new WeakMap<Buffer, Buffer>();
+const preparedJpeg = new WeakMap<Buffer, Buffer>();
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** A PNG already at the key size, which the device takes as is. */
+function isNativePng(buf: Buffer): boolean {
+  return (
+    buf.length > 24 &&
+    buf.subarray(0, 8).equals(PNG_SIGNATURE) &&
+    buf.readUInt32BE(16) === 196 && // IHDR width
+    buf.readUInt32BE(20) === 196 // IHDR height
+  );
+}
+
+/** A JPEG already at the key size (a fraction of a PNG's bytes for photos). */
+function isNativeJpeg(buf: Buffer): boolean {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return false;
+  let i = 2;
+  while (i + 9 < buf.length) {
+    if (buf[i] !== 0xff) return false;
+    const marker = buf[i + 1];
+    // SOF0..SOF3 carry the frame size: [len:2][precision:1][height:2][width:2]
+    if (marker >= 0xc0 && marker <= 0xc3) {
+      return buf.readUInt16BE(i + 5) === 196 && buf.readUInt16BE(i + 7) === 196;
+    }
+    i += 2 + buf.readUInt16BE(i + 2);
+  }
+  return false;
+}
+
 /** Delay after opening a freshly re-enumerated device before writing to it */
 const RECONNECT_SETTLE_MS = 1_000;
 
@@ -554,11 +586,11 @@ export class UlanziD200 extends EventEmitter {
   /**
    * Set display brightness (0-100).
    */
-  setBrightness(brightness: number): void {
+  setBrightness(brightness: number): Promise<void> {
     brightness = Math.max(0, Math.min(100, Math.round(brightness)));
     this.lastBrightness = brightness;
     const data = Buffer.from(String(brightness), 'utf-8');
-    this.enqueueWrite('SET_BRIGHTNESS', () => { this.writeRaw(buildPacket(OutCommand.SET_BRIGHTNESS, data)); });
+    return this.enqueueWrite('SET_BRIGHTNESS', () => { this.writeRaw(buildPacket(OutCommand.SET_BRIGHTNESS, data)); });
   }
 
   /**
@@ -590,9 +622,11 @@ export class UlanziD200 extends EventEmitter {
     this.smallWindowMode = mode;
     if (data.twelveHour != null) this.twelveHour = data.twelveHour;
 
-    const cpu = data.cpu ?? 0;
-    const mem = data.mem ?? 0;
-    const gpu = data.gpu ?? 0;
+    // The gauges take whole percentages
+    const pct = (v?: number) => Math.max(0, Math.min(100, Math.round(v ?? 0)));
+    const cpu = pct(data.cpu);
+    const mem = pct(data.mem);
+    const gpu = pct(data.gpu);
 
     const d = new Date();
     const pad2 = (n: number) => String(n).padStart(2, '0');
@@ -632,21 +666,35 @@ export class UlanziD200 extends EventEmitter {
   async startClock(opts?: {
     mode?: SmallWindowMode;
     twelveHour?: boolean;
+    /**
+     * Called on every tick; its fields are merged into the pushed data.
+     * Use it to feed the STATS gauges (cpu/mem/gpu) or a localized
+     * date/weekday — without it those go out as 0 and English.
+     */
+    provider?: () => Omit<SmallWindowData, 'mode'>;
   }): Promise<{ stop: () => void; setMode: (mode: SmallWindowMode) => void }> {
     if (opts?.twelveHour != null) this.twelveHour = opts.twelveHour;
     if (opts?.mode != null) this.smallWindowMode = opts.mode;
     this.stopClockInterval();
 
-    this.setSmallWindow({ mode: this.smallWindowMode });
-    this.clockTimer = setInterval(() => {
-      this.setSmallWindow({ mode: this.smallWindowMode });
-    }, 1000);
+    const push = () => {
+      let extra: Omit<SmallWindowData, 'mode'> = {};
+      try {
+        extra = opts?.provider?.() ?? {};
+      } catch (err) {
+        dbg('clock', `provider failed: ${err}`);
+      }
+      this.setSmallWindow({ ...extra, mode: this.smallWindowMode });
+    };
+
+    push();
+    this.clockTimer = setInterval(push, 1000);
 
     return {
       stop: () => this.stopClockInterval(),
       setMode: (mode: SmallWindowMode) => {
         this.smallWindowMode = mode;
-        this.setSmallWindow({ mode });
+        push();
       },
     };
   }
@@ -746,9 +794,8 @@ export class UlanziD200 extends EventEmitter {
 
     // Pre-process all frames once — use JPEG for smaller sizes (3-4x smaller
     // than PNG), which means fewer HID packets per frame = smoother animation
-    const prepared = await Promise.all(
-      frames.map((f) => this.prepareImage(f, true)),
-    );
+    const prepared: Buffer[] = [];
+    for (const f of frames) prepared.push(await this.prepareImage(f, true));
 
     let running = true;
     let frameIndex = 0;
@@ -976,6 +1023,14 @@ export class UlanziD200 extends EventEmitter {
   // ── internal ──────────────────────────────────────────────
 
   private async prepareImage(image: Buffer, jpeg = false): Promise<Buffer> {
+    // Callers usually render at the native size and reuse the same Buffer
+    // across frames: re-encoding those through sharp cost ~3ms per key per
+    // frame on a Raspberry Pi, which dominated the time of a full update.
+    if (isNativeJpeg(image) || (!jpeg && isNativePng(image))) return image;
+    const cache = jpeg ? preparedJpeg : preparedPng;
+    const hit = cache.get(image);
+    if (hit) return hit;
+
     let pipeline = sharp(image)
       .resize(UlanziD200.ICON_SIZE, UlanziD200.ICON_SIZE, {
         fit: 'contain',
@@ -987,7 +1042,9 @@ export class UlanziD200 extends EventEmitter {
     } else {
       pipeline = pipeline.png();
     }
-    return pipeline.toBuffer();
+    const out = await pipeline.toBuffer();
+    cache.set(image, out);
+    return out;
   }
 
   /**

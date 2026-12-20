@@ -131,6 +131,17 @@ Update the info window:
 }
 ```
 
+### `deck.startClock(opts?): Promise<{ stop(), setMode(mode) }>`
+
+Push the info window once a second. `opts.provider` is called on every tick and its fields are merged into the data, which is how the STATS gauges get real values and the digital modes a localized date or weekday:
+
+```typescript
+await deck.startClock({
+  mode: SmallWindowMode.STATS,
+  provider: () => ({ cpu: 12, mem: 48, gpu: 3, weekday: 'V', date: '2026.12.20.' }),
+});
+```
+
 ### `deck.startPolling(intervalMs?): void`
 
 Start polling for button events (default: 50ms interval).
@@ -176,7 +187,9 @@ Manifest key: {col}_{row}  (e.g. button 7 = "2_1")
 
 ## Protocol notes
 
-Communication uses 1024-byte HID packets with a `0x7C7C` header. Button images are sent as ZIP files containing a `manifest.json` and PNG icons. A dummy file workaround avoids a device bug where bytes at certain offsets (1016, 2040, ...) cannot be `0x00` or `0x7C`.
+Communication uses 1024-byte HID packets with a `0x7C7C` header. Button images are sent as ZIP files containing a `manifest.json` and PNG icons. A dummy file workaround avoids a device bug where bytes at certain offsets (1016, 2040, ...) cannot be `0x00` or `0x7C`; the pad size is predicted from one build rather than found by rebuilding.
+
+For fast updates, pass images that are already 196×196 PNG or JPEG: those go into the ZIP as they are (stored, not deflated again), while anything else is resized and re-encoded once and cached per Buffer.
 
 ## License
 
